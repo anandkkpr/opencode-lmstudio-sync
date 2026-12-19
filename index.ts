@@ -1,8 +1,10 @@
-import type { Plugin } from "@opencode-ai/plugin";
+import { Model, Plugin, Provider } from "@opencode/plugin";
 
 const LMS_OPENAI_BASE_URL = "http://127.0.0.1:1234/v1";
 const LMS_LMSAPI_BASE_URL = "http://127.0.0.1:1234/api/v1";
 const TIMEOUT_MS = 6000;
+const OPENAI_COMPAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
+const SERVICE = "lmstudio-sync";
 
 // LM Studio /api/v1/models response shape (native)
 interface NativeLMSModel {
@@ -42,34 +44,6 @@ interface OpenAILMSModel {
 interface LMSModelsResponse {
   models?: NativeLMSModel[]; // native /api/v1/models
   data?: OpenAILMSModel[]; // OpenAI-compatible /v1/models
-}
-
-// Opencode provider config shape (what the config hook receives)
-interface ModelEntry {
-  name?: string;
-  contextLength?: number;
-  reasoning?: boolean;
-  vision?: boolean;
-  [key: string]: unknown;
-}
-
-interface ProviderConfig {
-  npm?: string;
-  name?: string;
-  options?: {
-    isLMStudio?: boolean;
-    baseURL?: string;
-    apiKey?: string;
-    headers?: Record<string, string>;
-    [key: string]: unknown;
-  };
-  models?: Record<string, ModelEntry>;
-  [key: string]: unknown;
-}
-
-interface OpenCodeConfig {
-  provider?: Record<string, ProviderConfig>;
-  [key: string]: unknown;
 }
 
 const ARCH_FAMILIES: Array<[RegExp, string]> = [
@@ -293,195 +267,276 @@ function buildFriendlyName(m: NativeLMSModel): string {
   return parts.join(" ");
 }
 
-export const LMStudioSyncPlugin: Plugin = {
-  id: "lmstudio-sync",
-  setup: async ({ client }) => {
-    return {
-      config: async (config: OpenCodeConfig) => {
-        // ── 1. Find all providers marked with options.isLMStudio ─────────────────
-        if (!config.provider) return;
+function log(level: "info" | "warn" | "error", message: string) {
+  const line = `[${SERVICE}] ${message}`;
+  if (level === "warn") console.warn(line);
+  else if (level === "error") console.error(line);
+  else console.log(line);
+}
 
-        let totalAdded = 0;
-        let totalScanned = 0;
+// A model discovered in LM Studio, normalized before it enters the registry.
+interface SyncedModel {
+  id: string;
+  name: string;
+  contextLength?: number;
+  vision: boolean;
+  reasoning: boolean;
+}
 
-        for (const [providerKey, provider] of Object.entries(config.provider)) {
-          if ((provider as ProviderConfig)?.options.isLMStudio !== true)
-            continue;
+// Result of probing one LM Studio endpoint.
+interface SyncResult {
+  providerID: string;
+  origin: string;
+  openaiBase: string;
+  models: SyncedModel[];
+}
 
-          const p = provider as ProviderConfig;
-          totalScanned++;
-
-          // ── a. Derive base URLs from provider config or fall back to defaults
-          let rawBase: string;
-          if (p.options?.baseURL) {
-            rawBase = p.options.baseURL;
-          } else {
-            // check if this looks like a native API endpoint → use OpenAI default as chat base
-            const apiMatch = LMS_LMSAPI_BASE_URL.match(
-              /^(https?:\/\/[^/]+)(\/api\/v1)?$/,
-            );
-            rawBase = apiMatch ? `${apiMatch[1]}/v1` : LMS_OPENAI_BASE_URL;
-          }
-
-          let origin: string;
-          try {
-            const u = new URL(rawBase);
-            origin = u.origin;
-          } catch {
-            await client.app.log({
-              body: {
-                service: "lmstudio-sync",
-                level: "warn",
-                message: `Provider "${providerKey}" baseURL "${rawBase}" is not a valid URL — skipping`,
-              },
-            });
-            continue;
-          }
-
-          const openaiBase = (() => {
-            try {
-              const u = new URL(rawBase);
-              const path = u.pathname.replace(/\/+$/, "");
-              if (path === "" || path === "/api/v1") return `${u.origin}/v1`;
-              if (!path.endsWith("/v1")) return rawBase.replace(/\/+$/, "");
-              return rawBase.replace(/\/+$/, "");
-            } catch {
-              return rawBase;
-            }
-          })();
-
-          // ── b. Fetch native metadata for rich info (display_name, quant, architecture, etc.)
-          const bearerAuth = p.options?.apiKey || process.env.LMSTUDIO_API_KEY;
-
-          const authHeader = bearerAuth
-            ? { Authorization: `Bearer ${bearerAuth}` }
-            : {};
-
-          let nativeModels: NativeLMSModel[] | undefined;
-          try {
-            const metaUrl = `${origin}/api/v1/models`;
-            const res = await fetch(metaUrl, {
-              headers: authHeader,
-              signal: AbortSignal.timeout(TIMEOUT_MS),
-            });
-            if (res.ok) {
-              const json = (await res.json()) as LMSModelsResponse;
-              nativeModels = json.models || [];
-            }
-          } catch {
-            /* will fall through to OpenAI-compatible listing */
-          }
-
-          // ── c. Fetch OpenAI-compatible model list for IDs + capabilities
-          let openaiModels: OpenAILMSModel[] | undefined;
-          try {
-            const openaiUrl = `${openaiBase}/models`;
-            const res = await fetch(openaiUrl, {
-              headers: authHeader,
-              signal: AbortSignal.timeout(TIMEOUT_MS),
-            });
-            if (res.ok) {
-              const json = (await res.json()) as LMSModelsResponse;
-              openaiModels = json.data || [];
-            }
-          } catch {
-            /* no models synced for this provider */
-          }
-
-          // ── d. Merge native metadata onto OpenAI entries by matching ID ↔ key
-          const nativeMap = new Map<string, NativeLMSModel>();
-          if (nativeModels) {
-            for (const m of nativeModels) {
-              if (m.key) nativeMap.set(m.key.toLowerCase(), m);
-            }
-          }
-
-          // ── e. Ensure provider config exists and set baseURL to OpenAI-compatible endpoint
-          p.npm ??= "@ai-sdk/openai-compatible";
-          p.name ??= `LM Studio (${providerKey})`;
-          p.options.baseURL = openaiBase;
-          p.models ??= {};
-
-          // ── f. Merge discovered models (never overwrite manually set entries)
-          let added = 0;
-          if (openaiModels) {
-            for (const m of openaiModels) {
-              const id = m.id;
-              if (!id || p.models[id]) continue;
-
-              // Only include non-embedding models as chat-capable
-              if (m.type === "embedding") continue;
-
-              // Find matching native metadata by ID ↔ key match
-              const native = nativeMap.get(id.toLowerCase());
-
-              const entry: ModelEntry = {
-                name: buildFriendlyName(
-                  native ?? (m as unknown as NativeLMSModel),
-                ),
-              };
-
-              if (m.max_context_length)
-                entry.contextLength = m.max_context_length;
-              if (m.capabilities?.vision === true) entry.vision = true;
-
-              const r = m.capabilities?.reasoning;
-              if (r === true || (typeof r === "object" && r !== null)) {
-                entry.reasoning = true;
-              }
-
-              p.models[id] = entry;
-              added++;
-            }
-          } else if (nativeModels) {
-            // Only native API available — use key as ID, build names from native metadata
-            for (const m of nativeModels) {
-              const id = m.key || "";
-              if (!id || p.models[id]) continue;
-              if (m.type === "embedding") continue;
-
-              const entry: ModelEntry = { name: buildFriendlyName(m) };
-              if (m.max_context_length)
-                entry.contextLength = m.max_context_length;
-              if (m.capabilities?.vision === true) entry.vision = true;
-
-              p.models[id] = entry;
-              added++;
-            }
-          }
-
-          totalAdded += added;
-
-          await client.app.log({
-            body: {
-              service: "lmstudio-sync",
-              level: added > 0 ? "info" : "warn",
-              message: `Provider "${providerKey}" synced ${added} model(s) from LM Studio at ${origin}`,
-            },
-          });
-        }
-
-        if (totalScanned === 0) {
-          await client.app.log({
-            body: {
-              service: "lmstudio-sync",
-              level: "info",
-              message:
-                "No providers with isLMStudio=true found in config — nothing to sync",
-            },
-          });
-        } else {
-          await client.app.log({
-            body: {
-              service: "lmstudio-sync",
-              level: "info",
-              message: `Total: synced ${totalAdded} model(s) across ${totalScanned} LM Studio provider(s)`,
-            },
-          });
-        }
-      },
-    };
-  },
+// Loose read of the per-provider settings record. Provider settings accept
+// arbitrary JSON keys in addition to the typed runtime controls.
+type ProviderSettings = {
+  isLMStudio?: boolean;
+  baseURL?: string;
+  apiKey?: string;
+  [key: string]: unknown;
 };
 
-export default LMStudioSyncPlugin;
+// Fetch LM Studio's model lists with a timeout; undefined means "unreachable".
+async function fetchModels(
+  url: string,
+  headers: Record<string, string>,
+): Promise<LMSModelsResponse | undefined> {
+  try {
+    const res = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (res.ok) return (await res.json()) as LMSModelsResponse;
+  } catch {
+    /* fall through: endpoint unavailable */
+  }
+  return undefined;
+}
+
+// Derive { origin, openaiBase } the same way V1 did:
+// - an explicit baseURL wins, otherwise the default LM Studio port is used
+// - native /api/v1 endpoints are normalized to their OpenAI-compatible /v1
+// - missing /v1 suffixes are appended, trailing slashes removed
+function deriveBases(rawBase: string | undefined): {
+  origin: string;
+  openaiBase: string;
+} {
+  let base: string;
+  if (rawBase) {
+    base = rawBase;
+  } else {
+    const apiMatch = LMS_LMSAPI_BASE_URL.match(
+      /^(https?:\/\/[^/]+)(\/api\/v1)?$/,
+    );
+    base = apiMatch ? `${apiMatch[1]}/v1` : LMS_OPENAI_BASE_URL;
+  }
+
+  const origin = new URL(base).origin;
+
+  const openaiBase = (() => {
+    const u = new URL(base);
+    const path = u.pathname.replace(/\/+$/, "");
+    if (path === "" || path === "/api/v1") return `${u.origin}/v1`;
+    if (!path.endsWith("/v1")) return base.replace(/\/+$/, "");
+    return base.replace(/\/+$/, "");
+  })();
+
+  return { origin, openaiBase };
+}
+
+function toSyncedModel(
+  id: string,
+  openai: OpenAILMSModel | undefined,
+  native: NativeLMSModel | undefined,
+): SyncedModel {
+  const m = native ?? (openai as unknown as NativeLMSModel) ?? { key: id };
+  const vision =
+    openai?.capabilities?.vision === true ||
+    native?.capabilities?.vision === true;
+  const r = openai?.capabilities?.reasoning ?? native?.capabilities?.reasoning;
+  const reasoning = r === true || (typeof r === "object" && r !== null);
+  const entry: SyncedModel = {
+    id,
+    name: buildFriendlyName(m),
+    vision,
+    reasoning,
+  };
+  const contextLength =
+    openai?.max_context_length ?? native?.max_context_length;
+  if (contextLength) entry.contextLength = contextLength;
+  return entry;
+}
+
+// Probe one LM Studio endpoint and build the merged model list.
+async function syncProvider(
+  providerID: string,
+  settings: ProviderSettings | undefined,
+): Promise<SyncResult | { error: string }> {
+  let bases: { origin: string; openaiBase: string };
+  try {
+    bases = deriveBases(settings?.baseURL);
+  } catch {
+    return {
+      error: `Provider "${providerID}" baseURL "${settings?.baseURL}" is not a valid URL — skipping`,
+    };
+  }
+
+  const bearerAuth = settings?.apiKey || process.env.LMSTUDIO_API_KEY;
+  const authHeader: Record<string, string> = bearerAuth
+    ? { Authorization: `Bearer ${bearerAuth}` }
+    : {};
+
+  // a. Fetch native metadata for rich info (display_name, quant, architecture, …)
+  const nativeJson = await fetchModels(
+    `${bases.origin}/api/v1/models`,
+    authHeader,
+  );
+  const nativeModels = nativeJson?.models || [];
+
+  // b. Fetch the OpenAI-compatible model list for canonical IDs + capabilities
+  const openaiJson = await fetchModels(
+    `${bases.openaiBase}/models`,
+    authHeader,
+  );
+  const openaiModels = openaiJson?.data || [];
+
+  // c. Merge native metadata onto OpenAI entries by matching ID ↔ key
+  const nativeMap = new Map<string, NativeLMSModel>();
+  for (const m of nativeModels) {
+    if (m.key) nativeMap.set(m.key.toLowerCase(), m);
+  }
+
+  const models: SyncedModel[] = [];
+  if (openaiModels.length > 0) {
+    for (const m of openaiModels) {
+      // Only include non-embedding models as chat-capable
+      if (m.type === "embedding") continue;
+      const native = nativeMap.get(m.id.toLowerCase());
+      models.push(toSyncedModel(m.id, m, native));
+    }
+  } else {
+    // Only the native API is available — use key as ID, names from native metadata
+    for (const m of nativeModels) {
+      const id = m.key || "";
+      if (!id || m.type === "embedding") continue;
+      models.push(toSyncedModel(id, undefined, m));
+    }
+  }
+
+  return { providerID, ...bases, models };
+}
+
+// Convert a discovered model into a registry Model.Info.
+function toModelInfo(providerID: string, m: SyncedModel): Model.Info {
+  const base = Model.Info.default(
+    Provider.ID.make(providerID),
+    Model.ID.make(m.id),
+  );
+  const model: any = { ...base };
+  model.name = m.name;
+  if (m.contextLength) {
+    model.limit = { ...base.limit, context: m.contextLength };
+  }
+  // models.dev-style media capabilities: vision → image input, reasoning → reasoning output
+  model.capabilities = {
+    ...base.capabilities,
+    input: m.vision ? ["text", "image"] : ["text"],
+    output: m.reasoning ? ["text", "reasoning"] : ["text"],
+  };
+  return model as Model.Info;
+}
+
+export default Plugin.define({
+  id: SERVICE,
+  async setup(ctx) {
+    // ── 1. Find providers flagged with settings.isLMStudio ───────────────────
+    // Registry reads reflect every registration so far, so config-defined
+    // providers are visible here.
+    const listed = await ctx.provider.list();
+    const flagged = listed.data.filter(
+      (p) => (p.settings as ProviderSettings | undefined)?.isLMStudio === true,
+    );
+
+    if (flagged.length === 0) {
+      log(
+        "info",
+        "No providers with settings.isLMStudio=true found — nothing to sync",
+      );
+      return;
+    }
+
+    // ── 2. Probe every flagged LM Studio endpoint (async, before transforms).
+    // Transform callbacks must stay synchronous and replayable, so all network
+    // work happens here and only plain data is captured below.
+    const synced = new Map<string, SyncResult>();
+    for (const p of flagged) {
+      const result = await syncProvider(
+        p.id,
+        p.settings as ProviderSettings | undefined,
+      );
+      if ("error" in result) {
+        log("warn", result.error);
+        continue;
+      }
+      synced.set(result.providerID, result);
+      log(
+        result.models.length > 0 ? "info" : "warn",
+        `Provider "${result.providerID}" synced ${result.models.length} model(s) from LM Studio at ${result.origin}`,
+      );
+    }
+
+    // ── 3. Register one synchronous provider transform that merges discovered
+    // models into the flagged providers without overwriting existing entries.
+    const added: Record<string, number> = {};
+    await ctx.provider.transform((editor) => {
+      for (const [providerID, result] of synced) {
+        const record = editor.get(providerID);
+        if (!record) continue;
+        // Re-check the flag: config may have changed since setup fetched.
+        const settings = record.provider.settings as
+          | ProviderSettings
+          | undefined;
+        if (settings?.isLMStudio !== true) continue;
+
+        // Never overwrite manually configured model entries.
+        const existing = record.models;
+        const fresh = result.models.filter((m) => !existing.has(m.id));
+
+        // Point the provider at the OpenAI-compatible endpoint (V1 did this
+        // unconditionally; the derived value is a no-op when already correct).
+        editor.update(providerID, (provider) => {
+          provider.settings ??= {};
+          provider.settings.baseURL = result.openaiBase;
+          if (!provider.package) {
+            provider.package = OPENAI_COMPAT_PACKAGE;
+          }
+          if (!provider.name) {
+            provider.name = `LM Studio (${providerID})`;
+          }
+        });
+
+        if (fresh.length > 0) {
+          const merged = [
+            ...existing.values(),
+            ...fresh.map((m) => toModelInfo(providerID, m)),
+          ];
+          editor.models.set(providerID, merged);
+        }
+        added[providerID] = fresh.length;
+      }
+    });
+
+    // Force a registry read so the transform has replayed once, then report.
+    await ctx.model.list();
+
+    const totalAdded = Object.values(added).reduce((a, b) => a + b, 0);
+    log(
+      "info",
+      `Total: synced ${totalAdded} model(s) across ${flagged.length} LM Studio provider(s)`,
+    );
+  },
+});
